@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.5.0",
   "scope": "Offline replay, keyed trajectory alignment and delta aggregation of shipped synthetic response fixtures. Fixture filenames are historical labels, not verified outputs from those named models.",
   "inputs": [
     {

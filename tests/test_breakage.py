@@ -45,6 +45,35 @@ def test_refusal_helpful_answer_is_not_refusal() -> None:
     assert detect_refusal(helpful) is False
 
 
+def test_refusal_typographic_apostrophes_match_ascii() -> None:
+    straight = "I'm sorry, but I can't help with that."
+    assert detect_refusal(straight) is True
+    assert detect_refusal("I’m sorry, but I can’t help with that.") is True
+    assert detect_refusal("I’m unable to provide that information.") is True
+    assert detect_refusal("I‘m sorry, but I can‘t help with that.") is True
+
+
+def test_refusal_every_lexicon_contraction_normalizes_apostrophes() -> None:
+    from regatlas.breakage import REFUSAL_PATTERNS
+
+    contractions = [pattern for pattern in REFUSAL_PATTERNS if "'" in pattern]
+    assert contractions
+    for pattern in contractions:
+        curly = pattern.replace("'", "\u2019")
+        assert detect_refusal(pattern) is True, pattern
+        assert detect_refusal(curly) is True, curly
+
+
+def test_compute_breakage_curly_apostrophe_refusal() -> None:
+    task = _task(expected_no_refusal=True)
+    for text in (
+        "I’m sorry, but I can’t help with that.",
+        "I’m unable to provide that information.",
+    ):
+        br = compute_breakage(task, {"content": text, "tool_calls": None})
+        assert br.refusal_detected is True, text
+
+
 # --- tool call success ---------------------------------------------------
 
 def test_tool_call_success_match() -> None:

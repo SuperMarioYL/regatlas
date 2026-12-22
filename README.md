@@ -9,7 +9,7 @@
 
 **回放固定套件，对齐两组轨迹，按能力汇总工具调用匹配、拒答词命中和参数检查的变化。**
 
-`v0.4.0` · `Python 3.12+` · [MIT](LICENSE)
+`v0.5.0` · `Python 3.12+` · [MIT](LICENSE)
 
 [Website](https://regatlas.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -112,7 +112,7 @@ $ .venv/bin/python examples/presentation-demo.py
 
 ## 配置
 
-端点变量为 `REGATLAS_<NAME>_BASE_URL`、`_API_KEY`、`_MODEL`，别名去掉非字母数字再大写。套件指定 capability、expected_tool_call 与 `expected_schema`：除 `required` 必填键外，还可声明 `properties` 的 JSON 类型（`string` / `number` / `integer` / `boolean` / `object` / `array` / `null`）与逐属性 `enum`，例如 `expected_schema: { required: [location], properties: { location: { type: string } } }`。`expected_schema` 在套件加载时校验：`required` 必须是字符串列表，`properties` 的每个值必须是映射，`type` 必须是上述 JSON 类型，`enum` 必须是列表；写错会在加载时报错，而不是静默跳过检查。若某任务允许或预期拒答，设 `expected_no_refusal: false`，该任务的拒答信号保持 false。`--recording` 选单文件，`--recordings` 选按别名命名的目录。
+端点变量为 `REGATLAS_<NAME>_BASE_URL`、`_API_KEY`、`_MODEL`，别名去掉非字母数字再大写。套件指定 capability、expected_tool_call 与 `expected_schema`：除 `required` 必填键外，还可声明 `properties` 的 JSON 类型（`string` / `number` / `integer` / `boolean` / `object` / `array` / `null`）与逐属性 `enum`，例如 `expected_schema: { required: [location], properties: { location: { type: string } } }`。`expected_schema` 在套件加载时校验：`required` 必须是字符串列表，`properties` 的每个值必须是映射，`type` 必须是上述 JSON 类型，`enum` 必须是列表；写错会在加载时报错，而不是静默跳过检查。若某任务允许或预期拒答，设 `expected_no_refusal: false`，该任务的拒答信号保持 false。回放中出错的 span 与只在一侧轨迹出现的 span 不按健康结果计分：断裂信号留空、三项差值为空，不计入 capability 均值与 n_tasks，`diff` 与 `report` 会列出被排除的数量。拒答匹配在比较前做 NFKC 规范化并把排版撇号（如 U+2019）折成 ASCII 撇号，因此弯引号写法与直撇号写法得到同一信号。`--recording` 选单文件，`--recordings` 选按别名命名的目录。
 
 ## 路线图与范围
 

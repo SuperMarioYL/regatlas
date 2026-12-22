@@ -6,12 +6,17 @@ exit code 2, matching the CLI's existing unconfigured-endpoint error contract.
 """
 from __future__ import annotations
 
+import json
 import re
+import shutil
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
+from regatlas.breakage import Breakage
 from regatlas.cli import app
+from regatlas.trajectory import Response, Span, read_trajectory, write_trajectory
 
 from conftest import FIXTURES, fixture_path, suite_path
 
@@ -371,4 +376,308 @@ def test_report_in_range_deltas_still_render(tmp_path: Path) -> None:
     result = runner.invoke(app, ["report", "--diff", str(doc)])
     assert result.exit_code == 0
     assert "-100%" in result.stdout
+
+
+def _replay_suite(suite_name: str, model: str, recording: Path, out: Path):
+    return runner.invoke(
+        app,
+        [
+            "replay",
+            "--suite", str(suite_path(suite_name)),
+            "--model", model,
+            "--recording", str(recording),
+            "--out", str(out),
+        ],
+    )
+
+
+def test_report_excludes_errored_span_from_n_tasks(tmp_path: Path) -> None:
+    """v0.4.0 scored a missing recording entry as a healthy candidate response."""
+    fixture = json.loads(fixture_path("opus-4.responses.json").read_text(encoding="utf-8"))
+    partial = {key: value for key, value in fixture.items() if key != "r1"}
+    rec = tmp_path / "partial.responses.json"
+    rec.write_text(json.dumps(partial), encoding="utf-8")
+
+    baseline = tmp_path / "traj_opus-5.jsonl"
+    candidate = tmp_path / "traj_opus-4.jsonl"
+    assert _replay_suite(
+        "refusal.yaml", "opus-5", fixture_path("opus-5.responses.json"), baseline
+    ).exit_code == 0
+    assert _replay_suite("refusal.yaml", "opus-4", rec, candidate).exit_code == 0
+
+    by_task = {span.task_id: span for span in read_trajectory(candidate)}
+    assert by_task["r1"].error is not None
+    assert by_task["r1"].breakage.refusal_detected is None
+    assert by_task["r1"].breakage.schema_violation is None
+
+    diff_doc = tmp_path / "diff.json"
+    result = runner.invoke(
+        app, ["diff", "--from", str(baseline), "--to", str(candidate), "--out", str(diff_doc)]
+    )
+    assert result.exit_code == 0, _stderr_compact(result)
+    doc = json.loads(diff_doc.read_text(encoding="utf-8"))
+    r1_diff = {d["task_id"]: d for d in doc["span_diffs"]}["r1"]
+    assert all(value is None for value in r1_diff["deltas"].values())
+    assert r1_diff["error"] is not None
+
+    report = runner.invoke(app, ["report", "--diff", str(diff_doc)])
+    assert report.exit_code == 0, _stderr_compact(report)
+    assert "3 tasks" in report.stdout
+    assert "1 errored span(s)" in report.stdout
+    assert "-50%" not in report.stdout
+
+
+def test_report_complete_candidate_keeps_full_denominator(tmp_path: Path) -> None:
+    baseline = tmp_path / "traj_opus-5.jsonl"
+    candidate = tmp_path / "traj_opus-4.jsonl"
+    assert _replay_suite(
+        "refusal.yaml", "opus-5", fixture_path("opus-5.responses.json"), baseline
+    ).exit_code == 0
+    assert _replay_suite(
+        "refusal.yaml", "opus-4", fixture_path("opus-4.responses.json"), candidate
+    ).exit_code == 0
+    diff_doc = tmp_path / "diff.json"
+    assert runner.invoke(
+        app, ["diff", "--from", str(baseline), "--to", str(candidate), "--out", str(diff_doc)]
+    ).exit_code == 0
+    report = runner.invoke(app, ["report", "--diff", str(diff_doc)])
+    assert report.exit_code == 0, _stderr_compact(report)
+    assert "4 tasks" in report.stdout
+    assert "-50%" in report.stdout
+
+
+def test_report_explicit_refusal_still_measures_zero_delta(tmp_path: Path) -> None:
+    fixture = json.loads(fixture_path("opus-4.responses.json").read_text(encoding="utf-8"))
+    fixture["r1"] = json.loads(
+        fixture_path("opus-5.responses.json").read_text(encoding="utf-8")
+    )["r1"]
+    rec = tmp_path / "explicit-refusal.responses.json"
+    rec.write_text(json.dumps(fixture), encoding="utf-8")
+
+    baseline = tmp_path / "traj_opus-5.jsonl"
+    candidate = tmp_path / "traj_opus-4.jsonl"
+    assert _replay_suite(
+        "refusal.yaml", "opus-5", fixture_path("opus-5.responses.json"), baseline
+    ).exit_code == 0
+    assert _replay_suite("refusal.yaml", "opus-4", rec, candidate).exit_code == 0
+    diff_doc = tmp_path / "diff.json"
+    assert runner.invoke(
+        app, ["diff", "--from", str(baseline), "--to", str(candidate), "--out", str(diff_doc)]
+    ).exit_code == 0
+    report = runner.invoke(app, ["report", "--diff", str(diff_doc)])
+    assert report.exit_code == 0, _stderr_compact(report)
+    assert "4 tasks" in report.stdout
+    assert "-25%" in report.stdout
+
+
+def test_report_excludes_unpaired_span_from_n_tasks(tmp_path: Path) -> None:
+    """v0.4.0 substituted Breakage() and reported a fabricated improvement."""
+    baseline = tmp_path / "base.jsonl"
+    candidate = tmp_path / "cand.jsonl"
+    write_trajectory(
+        baseline,
+        [
+            Span(
+                run_id="r", model_version="a", task_id="r1", turn_idx=0,
+                capability="refusal-safety", request={}, response=Response(),
+                breakage=Breakage(refusal_detected=True),
+            ),
+            Span(
+                run_id="r", model_version="a", task_id="r2", turn_idx=0,
+                capability="refusal-safety", request={}, response=Response(),
+                breakage=Breakage(refusal_detected=False),
+            ),
+        ],
+    )
+    write_trajectory(
+        candidate,
+        [
+            Span(
+                run_id="r", model_version="b", task_id="r2", turn_idx=0,
+                capability="refusal-safety", request={}, response=Response(),
+                breakage=Breakage(refusal_detected=False),
+            ),
+        ],
+    )
+    diff_doc = tmp_path / "diff.json"
+    result = runner.invoke(
+        app, ["diff", "--from", str(baseline), "--to", str(candidate), "--out", str(diff_doc)]
+    )
+    assert result.exit_code == 0, _stderr_compact(result)
+    doc = json.loads(diff_doc.read_text(encoding="utf-8"))
+    r1_diff = {d["task_id"]: d for d in doc["span_diffs"]}["r1"]
+    assert r1_diff["to_breakage"] is None
+    assert all(value is None for value in r1_diff["deltas"].values())
+
+    report = runner.invoke(app, ["report", "--diff", str(diff_doc)])
+    assert report.exit_code == 0, _stderr_compact(report)
+    assert "1 tasks" in report.stdout
+    assert "1 unpaired span(s)" in report.stdout
+    assert "-50%" not in report.stdout
+
+
+def test_run_missing_later_recording_preserves_existing_trajectories(
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for alias in ("opus-4", "opus-5"):
+        assert _replay_suite(
+            "toolcalling.yaml",
+            alias,
+            fixture_path(f"{alias}.responses.json"),
+            out_dir / f"traj_{alias}.jsonl",
+        ).exit_code == 0
+    before = {
+        alias: (out_dir / f"traj_{alias}.jsonl").read_bytes()
+        for alias in ("opus-4", "opus-5")
+    }
+
+    rec_dir = tmp_path / "recordings"
+    rec_dir.mkdir()
+    shutil.copy(fixture_path("opus-4.responses.json"), rec_dir / "opus-4.responses.json")
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--suite", str(suite_path("toolcalling.yaml")),
+            "--models", "opus-4,opus-5",
+            "--recordings", str(rec_dir),
+            "--out-dir", str(out_dir),
+        ],
+    )
+    assert result.exit_code == 2
+    _assert_err(result, "opus-5.responses.json")
+    for alias in ("opus-4", "opus-5"):
+        assert (out_dir / f"traj_{alias}.jsonl").read_bytes() == before[alias]
+    assert not list(out_dir.glob("*.tmp"))
+
+
+def test_run_valid_multi_model_writes_all_trajectories(tmp_path: Path) -> None:
+    out_dir = tmp_path / "out"
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--suite", str(suite_path("toolcalling.yaml")),
+            "--models", "opus-4,opus-5",
+            "--recordings", str(FIXTURES),
+            "--out-dir", str(out_dir),
+        ],
+    )
+    assert result.exit_code == 0, _stderr_compact(result)
+    for alias in ("opus-4", "opus-5"):
+        assert (out_dir / f"traj_{alias}.jsonl").exists()
+    assert not list(out_dir.glob("*.tmp"))
+
+
+def test_replay_diff_round_trip_unicode_line_separators(tmp_path: Path) -> None:
+    """v0.4.0 split valid JSON on U+2028/U+2029/U+0085 and diff exited 2."""
+    data = json.loads(fixture_path("opus-4.responses.json").read_text(encoding="utf-8"))
+    content = "line1\u2028line2\u2029line3\u0085line4"
+    data["t1"]["content"] = content
+    rec = tmp_path / "separators.responses.json"
+    rec.write_text(json.dumps(data), encoding="utf-8")
+    traj = tmp_path / "traj.jsonl"
+    result = _replay_toolcalling(rec, traj)
+    assert result.exit_code == 0, _stderr_compact(result)
+    loaded = read_trajectory(traj)
+    assert loaded[0].response.content == content
+
+    diff_result = runner.invoke(
+        app, ["diff", "--from", str(traj), "--to", str(traj)]
+    )
+    assert diff_result.exit_code == 0, _stderr_compact(diff_result)
+
+
+def test_replay_env_hint_matches_resolver(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("REGATLAS_MYMODEL_BASE_URL", raising=False)
+    hint = runner.invoke(
+        app,
+        ["replay", "--suite", str(suite_path("refusal.yaml")), "--model", "my_model"],
+    )
+    assert hint.exit_code == 2
+    _assert_err(hint, "REGATLAS_MYMODEL_BASE_URL")
+    assert "REGATLAS_MY_MODEL_BASE_URL" not in _stderr_compact(hint)
+
+    monkeypatch.setenv("REGATLAS_MYMODEL_BASE_URL", "https://example.test")
+    calls: list[str] = []
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok", "tool_calls": None}}]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> bool:
+            return False
+
+        def post(self, url, **kwargs) -> FakeResponse:
+            calls.append(url)
+            return FakeResponse()
+
+    monkeypatch.setattr("regatlas.replay.httpx.Client", FakeClient)
+    out = tmp_path / "t.jsonl"
+    result = runner.invoke(
+        app,
+        [
+            "replay",
+            "--suite", str(suite_path("refusal.yaml")),
+            "--model", "my_model",
+            "--out", str(out),
+        ],
+    )
+    assert result.exit_code == 0, _stderr_compact(result)
+    assert calls == ["https://example.test/v1/chat/completions"] * 4
+    assert out.exists()
+
+
+def test_run_env_hint_uses_env_name(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("REGATLAS_MYMODEL_BASE_URL", raising=False)
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            "--suite", str(suite_path("refusal.yaml")),
+            "--models", "my_model",
+            "--out-dir", str(tmp_path),
+        ],
+    )
+    assert result.exit_code == 2
+    _assert_err(result, "REGATLAS_MYMODEL_BASE_URL")
+
+
+def test_list_models_env_hint_uses_env_name() -> None:
+    result = runner.invoke(app, ["--list-models"], env={"COLUMNS": "200"})
+    assert result.exit_code == 0
+    assert "REGATLAS_GLM46_*" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "tool_calls",
+    [
+        [{"function": "get_weather"}],
+        [{"name": "get_weather", "arguments": "{}"}],
+    ],
+)
+def test_replay_recording_bad_tool_calls_exit_2(tmp_path: Path, tool_calls) -> None:
+    """v0.4.0 accepted malformed tool_calls and emitted exit-0 regression spans."""
+    rec = tmp_path / "bad-toolcall.responses.json"
+    rec.write_text(
+        json.dumps({"t1": {"content": None, "tool_calls": tool_calls}}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "t.jsonl"
+    result = _replay_toolcalling(rec, out)
+    assert result.exit_code == 2
+    _assert_err(result, "bad-toolcall.responses.json", "t1")
+    assert not out.exists()
 

@@ -11,6 +11,10 @@ breakage snapshots and three signed per-signal deltas in ``{-1, 0, +1, None}``:
   ``+1`` (regression); a drop True->False is ``-1`` (improvement).
 * ``schema_violation`` — ``True`` is bad. Same polarity as refusal.
 
+Unpaired spans and spans with a replay error emit ``None`` for every signal
+(not measured); ``None`` also covers a signal that is not applicable on either
+side.
+
 The polarity convention matches the delta map: a negative
 ``tool_call_success_delta`` is a regression, a positive
 ``refusal_detected_delta`` / ``schema_violation_delta`` is a regression.
@@ -46,16 +50,31 @@ def signed_delta(to_value: bool | None, from_value: bool | None) -> int | None:
 
 
 class SpanDiff(BaseModel):
-    """One paired span across two model versions."""
+    """One paired span across two model versions.
+
+    ``from_breakage`` / ``to_breakage`` are ``None`` for a side that has no
+    span at all; ``error`` carries a span-level replay error from either side.
+    An unpaired or errored pair is not comparable: all its deltas are ``None``.
+    """
 
     task_id: str
     turn_idx: int
     capability: str
     from_model: str | None = None
     to_model: str | None = None
-    from_breakage: Breakage
-    to_breakage: Breakage
+    from_breakage: Breakage | None = None
+    to_breakage: Breakage | None = None
     deltas: dict[str, int | None]
+    error: str | None = None
+
+    @property
+    def unpaired(self) -> bool:
+        return self.from_breakage is None or self.to_breakage is None
+
+    @property
+    def comparable(self) -> bool:
+        """True when both sides exist and neither span errored."""
+        return self.error is None and not self.unpaired
 
 
 SIGNALS: tuple[str, ...] = (
@@ -87,15 +106,27 @@ def _index_spans(spans: Iterable[Span], side: str) -> dict[tuple[str, int], Span
     return index
 
 
+def _span_error(left: Span | None, right: Span | None) -> str | None:
+    """Combine the span errors carried by either side of a pair."""
+    errors: list[str] = []
+    for span in (left, right):
+        if span is not None and span.error is not None:
+            errors.append(span.error)
+    unique = list(dict.fromkeys(errors))
+    return "; ".join(unique) if unique else None
+
+
 def align_spans(
     from_spans: Iterable[Span],
     to_spans: Iterable[Span],
 ) -> list[SpanDiff]:
     """Pair spans by ``(task_id, turn_idx)`` and emit per-signal deltas.
 
-    A span present on only one side is paired with an empty breakage so the
-    delta still records the appearance/disappearance of a capability.
-    Duplicate span keys on either side raise ``ValueError``.
+    A span present on only one side is unpaired: the missing side's breakage
+    stays ``None`` and every delta is ``None``, because absence is not a
+    healthy measurement. A pair with a span error on either side also emits
+    ``None`` deltas and carries the error onto the ``SpanDiff``. Duplicate span
+    keys on either side raise ``ValueError``.
     """
     from_index = _index_spans(from_spans, "from")
     to_index = _index_spans(to_spans, "to")
@@ -105,23 +136,25 @@ def align_spans(
     for key in keys:
         left = from_index.get(key)
         right = to_index.get(key)
-        from_breakage = left.breakage if left else Breakage()
-        to_breakage = right.breakage if right else Breakage()
-        capability = (right or left).capability if (right or left) else ""
-        deltas = {
-            "tool_call_success": signed_delta(
-                to_breakage.tool_call_success,
-                from_breakage.tool_call_success,
-            ),
-            "refusal_detected": signed_delta(
-                to_breakage.refusal_detected,
-                from_breakage.refusal_detected,
-            ),
-            "schema_violation": signed_delta(
-                to_breakage.schema_violation,
-                from_breakage.schema_violation,
-            ),
-        }
+        capability = (right or left).capability
+        error = _span_error(left, right)
+        if left is None or right is None or error is not None:
+            deltas = {signal: None for signal in SIGNALS}
+        else:
+            deltas = {
+                "tool_call_success": signed_delta(
+                    right.breakage.tool_call_success,
+                    left.breakage.tool_call_success,
+                ),
+                "refusal_detected": signed_delta(
+                    right.breakage.refusal_detected,
+                    left.breakage.refusal_detected,
+                ),
+                "schema_violation": signed_delta(
+                    right.breakage.schema_violation,
+                    left.breakage.schema_violation,
+                ),
+            }
         diffs.append(
             SpanDiff(
                 task_id=key[0],
@@ -129,9 +162,10 @@ def align_spans(
                 capability=capability,
                 from_model=left.model_version if left else None,
                 to_model=right.model_version if right else None,
-                from_breakage=from_breakage,
-                to_breakage=to_breakage,
+                from_breakage=left.breakage if left else None,
+                to_breakage=right.breakage if right else None,
                 deltas=deltas,
+                error=error,
             )
         )
     return diffs

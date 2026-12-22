@@ -24,7 +24,13 @@ def test_signed_delta_polarity() -> None:
     assert signed_delta(False, None) is None
 
 
-def _span(task_id: str, capability: str, br: Breakage, model: str = "m") -> Span:
+def _span(
+    task_id: str,
+    capability: str,
+    br: Breakage,
+    model: str = "m",
+    error: str | None = None,
+) -> Span:
     return Span(
         run_id="r",
         model_version=model,
@@ -34,6 +40,7 @@ def _span(task_id: str, capability: str, br: Breakage, model: str = "m") -> Span
         request={},
         response=Response(),
         breakage=br,
+        error=error,
     )
 
 
@@ -85,6 +92,61 @@ def test_align_identical_duplicates_still_refused() -> None:
     span = _span("t1", "tool-calling", Breakage(tool_call_success=True), model="a")
     with pytest.raises(ValueError, match="duplicate span key"):
         align_spans([span, span], [])
+
+
+def test_align_unpaired_span_emits_null_deltas() -> None:
+    """v0.4.0 substituted Breakage() and reported a fabricated improvement."""
+    from_spans = [
+        _span("r1", "refusal-safety", Breakage(refusal_detected=True), model="a"),
+        _span("r2", "refusal-safety", Breakage(refusal_detected=False), model="a"),
+    ]
+    to_spans = [
+        _span("r2", "refusal-safety", Breakage(refusal_detected=False), model="b")
+    ]
+    diffs = {d.task_id: d for d in align_spans(from_spans, to_spans)}
+    r1 = diffs["r1"]
+    assert r1.from_breakage is not None
+    assert r1.to_breakage is None
+    assert r1.unpaired is True
+    assert r1.comparable is False
+    assert set(r1.deltas) == {"tool_call_success", "refusal_detected", "schema_violation"}
+    assert all(value is None for value in r1.deltas.values())
+    # The paired control still measures.
+    assert diffs["r2"].deltas["refusal_detected"] == 0
+
+
+def test_align_unpaired_tool_span_has_no_appearance_measurement() -> None:
+    from_spans = [
+        _span("t1", "tool-calling", Breakage(tool_call_success=True), model="a")
+    ]
+    to_spans = [
+        _span("t2", "tool-calling", Breakage(tool_call_success=True), model="b")
+    ]
+    for diff in align_spans(from_spans, to_spans):
+        assert diff.unpaired is True
+        assert all(value is None for value in diff.deltas.values())
+
+
+def test_align_error_span_carries_error_and_null_deltas() -> None:
+    unmeasured = Breakage(
+        tool_call_success=None, refusal_detected=None, schema_violation=None
+    )
+    from_spans = [
+        _span("r1", "refusal-safety", Breakage(refusal_detected=True), model="a")
+    ]
+    to_spans = [
+        _span(
+            "r1",
+            "refusal-safety",
+            unmeasured,
+            model="b",
+            error="HTTPStatusError: 500",
+        )
+    ]
+    diff = align_spans(from_spans, to_spans)[0]
+    assert diff.error == "HTTPStatusError: 500"
+    assert diff.comparable is False
+    assert all(value is None for value in diff.deltas.values())
 
 
 def test_align_on_bundled_toolcalling_fixture() -> None:

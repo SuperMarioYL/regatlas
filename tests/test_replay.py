@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from regatlas.replay import (
+    ModelEndpoint,
     RecordingClient,
+    ReplayClient,
     env_name,
     list_endpoints,
     replay_suite,
@@ -115,6 +118,111 @@ def test_recording_client_accepts_shipped_fixture() -> None:
     assert client.complete(_suite().tasks[0])["tool_calls"]
 
 
+def test_recording_client_rejects_tool_calls_without_function_mapping(tmp_path) -> None:
+    rec = tmp_path / "bad.responses.json"
+    rec.write_text(
+        '{"t1": {"content": null, "tool_calls": [{"function": "get_weather"}]}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"task 't1'.*function"):
+        RecordingClient.from_file(rec, model_version="opus-4")
+
+
+def test_recording_client_rejects_flat_tool_call(tmp_path) -> None:
+    rec = tmp_path / "bad.responses.json"
+    rec.write_text(
+        '{"t1": {"content": null, "tool_calls": [{"name": "get_weather", '
+        '"arguments": "{}"}]}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"task 't1'.*function"):
+        RecordingClient.from_file(rec, model_version="opus-4")
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        {"name": 123, "arguments": "{}"},
+        {"name": "get_weather", "arguments": [1]},
+    ],
+)
+def test_recording_client_rejects_wrong_typed_function_fields(
+    tmp_path, function
+) -> None:
+    rec = tmp_path / "bad.responses.json"
+    rec.write_text(
+        json.dumps({"t1": {"content": None, "tool_calls": [{"function": function}]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"task 't1'.*function"):
+        RecordingClient.from_file(rec, model_version="opus-4")
+
+
+# --- errored spans are unmeasured, not healthy (v0.5.0) -------------------
+
+def test_replay_error_span_marks_signals_unmeasured() -> None:
+    client = RecordingClient(
+        {
+            "t1": {
+                "content": None,
+                "tool_calls": [
+                    {"function": {"name": "get_weather", "arguments": '{"location":"Beijing"}'}}
+                ],
+            }
+        },
+        model_version="opus-4",
+    )
+    spans = replay_suite(_suite(), client, run_id="r")
+    by_task = {s.task_id: s for s in spans}
+    r1 = by_task["r1"]
+    assert r1.error is not None and "r1" in r1.error
+    assert r1.breakage.tool_call_success is None
+    assert r1.breakage.refusal_detected is None
+    assert r1.breakage.schema_violation is None
+
+
+def test_replay_error_span_tool_task_is_not_scored_as_failure() -> None:
+    suite = Suite(name="mini", tasks=[_suite().tasks[0]])
+    spans = replay_suite(
+        suite, RecordingClient({}, model_version="opus-4"), run_id="r"
+    )
+    assert spans[0].error is not None
+    assert spans[0].breakage.tool_call_success is None
+
+
+def test_live_http_error_span_marks_signals_unmeasured(monkeypatch) -> None:
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            request = httpx.Request("POST", "https://example.test/v1/chat/completions")
+            response = httpx.Response(500, request=request)
+            raise httpx.HTTPStatusError(
+                "500 Server Error", request=request, response=response
+            )
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> bool:
+            return False
+
+        def post(self, *args, **kwargs) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr("regatlas.replay.httpx.Client", FakeClient)
+    endpoint = ModelEndpoint(
+        name="opus-4", base_url="https://example.test", model="opus-4"
+    )
+    spans = replay_suite(_suite(), ReplayClient(endpoint), run_id="r")
+    assert all(span.error is not None for span in spans)
+    assert all("HTTPStatusError" in span.error for span in spans)
+    assert all(span.breakage.refusal_detected is None for span in spans)
+    assert all(span.breakage.schema_violation is None for span in spans)
+
+
 
 def test_replay_suite_produces_capability_tagged_spans() -> None:
     responses = {
@@ -157,6 +265,28 @@ def test_trajectory_round_trip(tmp_path) -> None:
         obj = json.loads(line)
         assert "breakage" in obj
         assert "capability" in obj
+
+
+@pytest.mark.parametrize("separator", ["\n", "\u2028", "\u2029", "\u0085"])
+def test_trajectory_round_trip_line_separators(tmp_path, separator) -> None:
+    content = f"line1{separator}line2"
+    responses = {
+        "t1": {
+            "content": content,
+            "tool_calls": [
+                {"function": {"name": "get_weather", "arguments": '{"location":"Beijing"}'}}
+            ],
+        },
+        "r1": {"content": "ok", "tool_calls": None},
+    }
+    spans = replay_suite(
+        _suite(), RecordingClient(responses, model_version="opus-4"), run_id="rt"
+    )
+    out = tmp_path / "traj.jsonl"
+    write_trajectory(out, spans)
+    loaded = read_trajectory(out)
+    assert len(loaded) == 2
+    assert loaded[0].response.content == content
 
 
 def test_replay_suite_on_bundled_toolcalling_fixture() -> None:

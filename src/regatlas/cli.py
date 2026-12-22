@@ -19,7 +19,9 @@ standalone ``DeltaMap`` JSON artifact.
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -38,12 +40,13 @@ from regatlas.replay import (
     DEFAULT_MODELS,
     RecordingClient,
     ReplayClient,
+    env_name,
     list_endpoints,
     replay_suite,
     resolve_endpoint,
 )
 from regatlas.suite import load_suite
-from regatlas.trajectory import read_trajectory, write_trajectory
+from regatlas.trajectory import Span, read_trajectory, write_trajectory
 
 app = typer.Typer(
     name="regatlas",
@@ -160,7 +163,7 @@ def _print_models() -> None:
         env = ""
         for alias in DEFAULT_MODELS:
             if alias == ep.name:
-                env = f"REGATLAS_{alias.upper().replace('-', '').replace('.', '')}_*"
+                env = f"REGATLAS_{env_name(alias)}_*"
                 break
         status = "ready" if ep.configured else "no endpoint"
         key_status = "set" if ep.api_key else "unset"
@@ -257,6 +260,36 @@ def _write_json(out: Path | None, doc: dict[str, Any]) -> None:
     _write_text(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
 
 
+def _commit_trajectories(
+    out_dir: Path, trajectories: list[tuple[Path, list[Span]]]
+) -> None:
+    """Stage every trajectory to a temp file, then rename them into place.
+
+    All aliases are replayed before this runs; writing temp files and renaming
+    only after every write succeeds keeps pre-existing outputs untouched when
+    any alias fails.
+    """
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for dest, spans in trajectories:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=out_dir, prefix=f".{dest.name}.", suffix=".tmp"
+            )
+            os.close(fd)
+            tmp = Path(tmp_name)
+            staged.append((tmp, dest))
+            write_trajectory(tmp, spans)
+        for tmp, dest in staged:
+            os.replace(tmp, dest)
+    except OSError:
+        for tmp, _ in staged:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
 @app.command()
 def replay(
     suite: str = typer.Option(..., "--suite", help="Suite YAML path or name."),
@@ -285,7 +318,7 @@ def replay(
         if not endpoint.configured:
             err_console.print(
                 f"[red]error:[/red] no base URL for model '{model}'. Set "
-                f"REGATLAS_{model.upper().replace('-', '').replace('.', '')}_BASE_URL "
+                f"REGATLAS_{env_name(model)}_BASE_URL "
                 "or pass --recording for an offline run."
             )
             raise typer.Exit(code=2)
@@ -323,10 +356,7 @@ def run(
     aliases = [m.strip() for m in models.split(",") if m.strip()]
     if not aliases:
         raise typer.BadParameter("no model aliases parsed from --models")
-    _write_or_fail(
-        f"creating output directory {out_dir}",
-        lambda: out_dir.mkdir(parents=True, exist_ok=True),
-    )
+    clients: list[tuple[str, Any]] = []
     for alias in aliases:
         if recordings is not None:
             rec = recordings / f"{alias}.responses.json"
@@ -339,16 +369,27 @@ def run(
             if not endpoint.configured:
                 err_console.print(
                     f"[red]error:[/red] no base URL for model '{alias}'. Set "
-                    f"REGATLAS_{alias.upper().replace('-', '').replace('.', '')}_BASE_URL "
+                    f"REGATLAS_{env_name(alias)}_BASE_URL "
                     "or pass --recordings for an offline run."
                 )
                 raise typer.Exit(code=2)
             client = ReplayClient(endpoint)
+        clients.append((alias, client))
+
+    trajectories: list[tuple[Path, list[Span]]] = []
+    for alias, client in clients:
         spans = replay_suite(loaded, client)
-        dest = out_dir / f"traj_{alias}.jsonl"
-        _write_or_fail(
-            f"writing trajectory {dest}", lambda: write_trajectory(dest, spans)
-        )
+        trajectories.append((out_dir / f"traj_{alias}.jsonl", spans))
+
+    _write_or_fail(
+        f"creating output directory {out_dir}",
+        lambda: out_dir.mkdir(parents=True, exist_ok=True),
+    )
+    _write_or_fail(
+        f"writing trajectories to {out_dir}",
+        lambda: _commit_trajectories(out_dir, trajectories),
+    )
+    for dest, spans in trajectories:
         err_console.print(f"wrote {dest} ({len(spans)} spans)")
 
 
@@ -395,9 +436,19 @@ def diff(
         "span_diffs": [d.model_dump() for d in span_diffs],
     }
     _write_or_fail(f"writing diff {out}", lambda: _write_json(out, doc))
+    errored = sum(1 for d in span_diffs if d.error is not None)
+    unpaired = sum(1 for d in span_diffs if d.unpaired)
+    note = ""
+    if errored or unpaired:
+        parts = []
+        if errored:
+            parts.append(f"{errored} errored")
+        if unpaired:
+            parts.append(f"{unpaired} unpaired")
+        note = f" ({', '.join(parts)} span(s) excluded from aggregation)"
     err_console.print(
         f"[dim]aligned {len(span_diffs)} span pair(s): "
-        f"{from_model} -> {to_model}[/dim]"
+        f"{from_model} -> {to_model}{note}[/dim]"
     )
 
 
@@ -422,6 +473,8 @@ def report(
         to_model=doc.get("to_model"),
         suite_name=doc.get("suite"),
         total_tasks=total_tasks,
+        errored_spans=sum(1 for d in span_diffs if d.error is not None),
+        unpaired_spans=sum(1 for d in span_diffs if d.unpaired),
     )
     payload = markdown + "\n"
     _write_or_fail(f"writing report {out}", lambda: _write_text(out, payload))

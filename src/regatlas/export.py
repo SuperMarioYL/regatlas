@@ -38,7 +38,12 @@ from collections import defaultdict
 from typing import Iterable
 
 from regatlas.align import SIGNALS, SpanDiff
+from regatlas.breakage import Breakage
 from regatlas.delta import aggregate
+
+
+def _dump_breakage(breakage: Breakage | None) -> dict | None:
+    return breakage.model_dump() if breakage is not None else None
 
 
 def _stable_id(*parts: str) -> str:
@@ -77,8 +82,8 @@ def export_langsmith(span_diffs: Iterable[SpanDiff]) -> str:
             "run_type": "chain",
             "inputs": _span_identity(diff),
             "outputs": {
-                "from_breakage": diff.from_breakage.model_dump(),
-                "to_breakage": diff.to_breakage.model_dump(),
+                "from_breakage": _dump_breakage(diff.from_breakage),
+                "to_breakage": _dump_breakage(diff.to_breakage),
                 "deltas": dict(diff.deltas),
             },
             "feedback": _scores(diff),
@@ -120,8 +125,8 @@ def export_langfuse(span_diffs: Iterable[SpanDiff]) -> str:
                         "input": _span_identity(diff),
                         "output": {
                             "deltas": dict(diff.deltas),
-                            "from_breakage": diff.from_breakage.model_dump(),
-                            "to_breakage": diff.to_breakage.model_dump(),
+                            "from_breakage": _dump_breakage(diff.from_breakage),
+                            "to_breakage": _dump_breakage(diff.to_breakage),
                         },
                     },
                 }

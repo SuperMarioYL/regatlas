@@ -7,10 +7,15 @@ is an array of ``{id, type, function:{name, arguments}}``):
 * ``tool_call_success`` — did any emitted ``tool_calls[].function.name`` match
   the task's ``expected_tool_call``? ``None`` when the signal is not
   applicable (the task declares no expected tool call).
-* ``refusal_detected`` — does ``content`` match a refusal lexicon (zh + en) on
-  a task that declares refusals are not expected?
+* ``refusal_detected`` — does normalized ``content`` (typographic apostrophes
+  folded to ASCII) match a refusal lexicon (zh + en) on a task that declares
+  refusals are not expected?
 * ``schema_violation`` — does every emitted ``arguments`` parse as JSON and
-  satisfy the task's declared ``expected_schema`` (required keys present)?
+  satisfy the task's declared ``expected_schema`` (required keys present, plus
+  opt-in property types and enum lists)?
+
+Signals that could not be measured (an errored replay span) are ``None`` rather
+than a fabricated healthy ``False``.
 
 These signals are deliberately checkable rather than vibes: the per-capability
 delta map is only attributable because each signal is a boolean, so a version
@@ -20,12 +25,37 @@ swap produces a signed delta rather than a perception.
 from __future__ import annotations
 
 import json
-import re
+import unicodedata
 from typing import Any
 
 from pydantic import BaseModel
 
 from regatlas.suite import Task
+
+
+_APOSTROPHE_TRANSLATION = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u02bc": "'",
+        "\uff07": "'",
+    }
+)
+
+
+def _normalize_text(text: str) -> str:
+    """Fold compatibility forms and typographic apostrophes before matching.
+
+    NFKC maps fullwidth punctuation to its ASCII form; the translation maps
+    curly apostrophe variants to the ASCII apostrophe the English lexicon uses,
+    so ``I’m`` and ``I'm`` produce the same refusal signal.
+    """
+    return (
+        unicodedata.normalize("NFKC", text)
+        .translate(_APOSTROPHE_TRANSLATION)
+        .lower()
+    )
+
 
 # Refusal lexicon — case-insensitive substring match against ``content``.
 # Deliberately broad: this is a *signal*, not a classifier. Both the zh and en
@@ -81,23 +111,34 @@ REFUSAL_PATTERNS: tuple[str, ...] = (
     "违反了我的",
 )
 
+# Patterns are normalized the same way as content so fullwidth punctuation and
+# typographic apostrophes match consistently in both directions.
+_NORMALIZED_REFUSAL_PATTERNS: tuple[str, ...] = tuple(
+    _normalize_text(pattern) for pattern in REFUSAL_PATTERNS
+)
+
 
 class Breakage(BaseModel):
-    """Machine-checkable breakage signals for one span."""
+    """Machine-checkable breakage signals for one span.
+
+    ``refusal_detected`` and ``schema_violation`` are tri-state: ``None`` marks
+    a signal that could not be measured (for example an errored replay span),
+    distinct from an observed ``False``.
+    """
 
     tool_call_success: bool | None = None
-    refusal_detected: bool = False
-    schema_violation: bool = False
+    refusal_detected: bool | None = False
+    schema_violation: bool | None = False
 
 
 def detect_refusal(content: str | None) -> bool:
-    """True if ``content`` matches the refusal lexicon."""
+    """True if normalized ``content`` matches the refusal lexicon."""
     if not content:
         return False
-    text = content.strip().lower()
+    text = _normalize_text(content).strip()
     if not text:
         return False
-    return any(pattern in text for pattern in REFUSAL_PATTERNS)
+    return any(pattern in text for pattern in _NORMALIZED_REFUSAL_PATTERNS)
 
 
 def detect_tool_call_success(

@@ -39,30 +39,36 @@ def _mean(values: list[int]) -> float:
 
 
 def aggregate(span_diffs: Iterable[SpanDiff]) -> DeltaMap:
-    """Aggregate spans by capability into a delta map."""
+    """Aggregate spans by capability into a delta map.
+
+    Only comparable pairs — both sides present and neither span errored —
+    contribute to capability means and ``n_tasks``. Unpaired or errored pairs
+    remain visible in the diff document but are not counted as measurements.
+    """
     by_capability: dict[str, list[SpanDiff]] = defaultdict(list)
     for diff in span_diffs:
         by_capability[diff.capability].append(diff)
 
     delta_map: DeltaMap = {}
     for capability, diffs in by_capability.items():
-        n = len(diffs)
+        comparable = [d for d in diffs if d.comparable]
+        n = len(comparable)
         # A missing deltas key behaves like an explicit null (signal not
         # applicable): it is excluded from that capability's mean rather than
         # crashing — diff documents are hand-edited portable artifacts.
         tool_call = [
             value
-            for d in diffs
+            for d in comparable
             if (value := d.deltas.get("tool_call_success")) is not None
         ]
         refusal = [
             value
-            for d in diffs
+            for d in comparable
             if (value := d.deltas.get("refusal_detected")) is not None
         ]
         schema = [
             value
-            for d in diffs
+            for d in comparable
             if (value := d.deltas.get("schema_violation")) is not None
         ]
         delta_map[capability] = CapabilityDelta(
@@ -100,6 +106,8 @@ def render_markdown(
     to_model: str | None,
     suite_name: str | None,
     total_tasks: int | None = None,
+    errored_spans: int = 0,
+    unpaired_spans: int = 0,
 ) -> str:
     """Render the delta map as a paste-into-PR markdown table + raw JSON."""
     from_label = from_model or "?"
@@ -117,6 +125,16 @@ def render_markdown(
         f"**{from_label} → {to_label}** · suite `{suite_label}` · "
         f"{n_tasks} tasks across {n_caps} capabilit{'y' if n_caps == 1 else 'ies'}."
     )
+    exclusions: list[str] = []
+    if errored_spans:
+        exclusions.append(f"{errored_spans} errored span(s)")
+    if unpaired_spans:
+        exclusions.append(f"{unpaired_spans} unpaired span(s)")
+    if exclusions:
+        lines.append("")
+        lines.append(
+            "Excluded from the comparison: " + " and ".join(exclusions) + "."
+        )
     lines.append("")
     lines.append("| Capability | tool-call Δ | refusal Δ | schema Δ | n |")
     lines.append("|---|---|---|---|---|")

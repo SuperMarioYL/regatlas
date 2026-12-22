@@ -149,7 +149,9 @@ class RecordingClient:
         A fixture whose value is not an object (or whose ``content`` /
         ``tool_calls`` have the wrong type) is malformed *input*, not a model
         response: accepting it would turn every task into an error span and
-        misattribute the malformed file to a model regression. Raise ValueError
+        misattribute the malformed file to a model regression. Each
+        ``tool_calls`` item must carry a nested ``function`` mapping with a
+        string-or-null name and string/mapping/null arguments. Raise ValueError
         so the CLI's input-error contract reports it and exits 2.
         """
         with Path(path).open("r", encoding="utf-8") as fh:
@@ -169,6 +171,7 @@ class RecordingClient:
                     f"recording file {path} entry for task {task_id!r} is "
                     f"invalid: {exc.errors()[0]['msg']}"
                 ) from exc
+            _validate_tool_calls(path, task_id, entry)
         return cls(data, model_version=model_version)
 
     def complete(self, task: Task) -> dict[str, Any]:
@@ -181,6 +184,35 @@ class RecordingClient:
         }
 
 
+def _validate_tool_calls(
+    path: str | Path, task_id: str, entry: dict[str, Any]
+) -> None:
+    """Reject ``tool_calls`` items the breakage detectors cannot interpret."""
+    tool_calls = entry.get("tool_calls")
+    if tool_calls is None:
+        return
+    for index, call in enumerate(tool_calls):
+        fn = call.get("function")
+        if not isinstance(fn, dict):
+            raise ValueError(
+                f"recording file {path} entry for task {task_id!r} "
+                f"tool_calls[{index}] must have a 'function' mapping"
+            )
+        name = fn.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(
+                f"recording file {path} entry for task {task_id!r} "
+                f"tool_calls[{index}].function.name must be a string or null"
+            )
+        arguments = fn.get("arguments")
+        if arguments is not None and not isinstance(arguments, (str, dict)):
+            raise ValueError(
+                f"recording file {path} entry for task {task_id!r} "
+                f"tool_calls[{index}].function.arguments must be a string, "
+                "mapping, or null"
+            )
+
+
 def replay_suite(
     suite: Suite,
     client: Client,
@@ -191,7 +223,9 @@ def replay_suite(
 
     Each task becomes one capability-tagged span with breakage signals. Network
     or fixture errors are captured per-span (``error`` field) rather than
-    aborting the run, so a partial trajectory is still attributable.
+    aborting the run, so a partial trajectory is still attributable. Errored
+    spans carry unmeasured (``None``) breakage signals instead of fabricated
+    healthy booleans, so they are excluded from delta aggregation downstream.
     """
     run_id = run_id or f"regatlas-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     spans: list[Span] = []
@@ -213,9 +247,9 @@ def replay_suite(
         except Exception as exc:  # noqa: BLE001 — per-span capture
             response = Response()
             breakage = Breakage(
-                tool_call_success=detect_failure_success(task),
-                refusal_detected=False,
-                schema_violation=False,
+                tool_call_success=None,
+                refusal_detected=None,
+                schema_violation=None,
             )
             error = f"{type(exc).__name__}: {exc}"
         spans.append(
@@ -232,10 +266,3 @@ def replay_suite(
             )
         )
     return spans
-
-
-def detect_failure_success(task: Task) -> bool | None:
-    """On error, a tool-call expectation is treated as not met."""
-    if task.expected_tool_call is None:
-        return None
-    return False

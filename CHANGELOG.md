@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-23
+
+### Fixed
+- Errored replay spans are no longer scored as healthy model signals. The
+  exception branch now leaves all three breakage signals unmeasured (`null`)
+  instead of synthesizing `refusal_detected: false` / `schema_violation: false`,
+  `diff` carries the span error onto the `SpanDiff` and emits null deltas for
+  every signal, and `report` excludes the pair from capability means and
+  `n_tasks` while surfacing the excluded count.
+- Unpaired spans — present on only one trajectory — are no longer compared
+  against a fabricated healthy `Breakage()`. The missing side's breakage stays
+  `null`, every delta is `null`, and the pair is excluded from `n_tasks`
+  instead of reporting a fabricated improvement.
+- `regatlas run` now loads every alias's recording/endpoint before replaying
+  or writing, and stages each trajectory to a temp file before renaming all
+  outputs into place. A missing later alias recording exits 2 and leaves
+  pre-existing trajectories byte-for-byte untouched.
+- Refusal detection normalizes NFKC compatibility forms and maps typographic
+  apostrophes (U+2018, U+2019, U+02BC, U+FF07) to ASCII before matching, so
+  curly-quote English refusals produce the same signal as straight quotes.
+- The trajectory reader splits only on the newline the writer uses, so content
+  containing U+2028, U+2029 or U+0085 round-trips through `diff` instead of
+  producing malformed JSON fragments.
+- CLI endpoint hints use the shared `env_name` normalization, so aliases with
+  underscores or other punctuation name the same environment variable
+  `resolve_endpoint` reads (e.g. `REGATLAS_MYMODEL_BASE_URL`).
+- Recording validation rejects `tool_calls` entries without a nested `function`
+  mapping, or with non-string/null names or non-string/mapping/null arguments,
+  at load time with exit 2 instead of emitting exit-0 model-regression spans.
+
+### Changed
+- Version lockstep bump to 0.5.0 across every surface: `VERSION`,
+  `pyproject.toml`, `regatlas.__version__` (drives `--version`), both README
+  hero lines, and `web/site.json` (`meta.content_version` and footer tag).
+  README and site prose now describe the corrected error/unpaired-span
+  semantics and refusal apostrophe normalization.
+
 ## [0.4.0] - 2026-11-19
 
 ### Fixed
@@ -128,3 +165,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 [0.2.0]: https://github.com/SuperMarioYL/regatlas/releases/tag/v0.2.0
 [0.3.0]: https://github.com/SuperMarioYL/regatlas/releases/tag/v0.3.0
 [0.4.0]: https://github.com/SuperMarioYL/regatlas/releases/tag/v0.4.0
+[0.5.0]: https://github.com/SuperMarioYL/regatlas/releases/tag/v0.5.0

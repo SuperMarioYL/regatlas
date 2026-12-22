@@ -60,11 +60,16 @@ def write_trajectory(
 
 
 def read_trajectory(path: str | Path) -> list[Span]:
-    """Read a trajectory JSONL file into a list of spans."""
+    """Read a trajectory JSONL file into a list of spans.
+
+    Split only on the newline the writer joins with: ``str.splitlines`` also
+    breaks on U+2028/U+2029/U+0085, which pydantic emits literally inside JSON
+    strings, so valid content would be torn into malformed fragments.
+    """
     p = Path(path)
     spans: list[Span] = []
     text = p.read_text(encoding="utf-8")
-    for line in text.splitlines():
+    for line in text.split("\n"):
         line = line.strip()
         if not line:
             continue

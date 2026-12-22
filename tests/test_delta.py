@@ -5,7 +5,7 @@ import json
 
 from regatlas.align import SpanDiff, align_spans
 from regatlas.breakage import Breakage
-from regatlas.delta import aggregate, render_markdown
+from regatlas.delta import CapabilityDelta, aggregate, render_markdown
 from regatlas.replay import RecordingClient, replay_suite
 from regatlas.suite import load_suite
 
@@ -78,6 +78,56 @@ def test_aggregate_missing_delta_keys_is_not_applicable() -> None:
     assert cap.tool_call_success_delta is None
     assert cap.schema_violation_delta is None
     assert cap.refusal_detected_delta == 1.0
+
+
+def test_aggregate_excludes_errored_and_unpaired_pairs() -> None:
+    paired = SpanDiff(
+        task_id="r1",
+        turn_idx=0,
+        capability="c",
+        from_breakage=Breakage(refusal_detected=True),
+        to_breakage=Breakage(refusal_detected=False),
+        deltas={"tool_call_success": None, "refusal_detected": -1, "schema_violation": 0},
+    )
+    errored = SpanDiff(
+        task_id="r2",
+        turn_idx=0,
+        capability="c",
+        from_breakage=Breakage(refusal_detected=True),
+        to_breakage=Breakage(
+            tool_call_success=None, refusal_detected=None, schema_violation=None
+        ),
+        deltas={"tool_call_success": None, "refusal_detected": None, "schema_violation": None},
+        error="KeyError: no recorded response for task 'r2'",
+    )
+    unpaired = SpanDiff(
+        task_id="r3",
+        turn_idx=0,
+        capability="c",
+        from_breakage=Breakage(refusal_detected=True),
+        to_breakage=None,
+        deltas={"tool_call_success": None, "refusal_detected": None, "schema_violation": None},
+    )
+    cap = aggregate([paired, errored, unpaired])["c"]
+    assert cap.n_tasks == 1
+    assert cap.refusal_detected_delta == -1.0
+    assert cap.schema_violation_delta == 0.0
+
+
+def test_render_markdown_surfaces_excluded_spans() -> None:
+    delta_map = {"c": CapabilityDelta(refusal_detected_delta=-1.0, n_tasks=3)}
+    md = render_markdown(
+        delta_map,
+        from_model="a",
+        to_model="b",
+        suite_name="s",
+        total_tasks=3,
+        errored_spans=1,
+        unpaired_spans=2,
+    )
+    assert "3 tasks" in md
+    assert "1 errored span(s)" in md
+    assert "2 unpaired span(s)" in md
 
 
 def test_render_markdown_contains_capability_and_deltas() -> None:
