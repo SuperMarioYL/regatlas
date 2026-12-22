@@ -146,8 +146,8 @@
           "light": "/assets/presentation/integrations-light.svg",
           "dark": "/assets/presentation/integrations-dark.svg",
           "alt": {
-            "zh": "内置 toolcalling 与 refusal 两套任务。工具成功信号检查是否输出预期工具名，不执行那个工具；schema 检查 JSON 与 required 字段，不是完整 JSON Schema 验证。拒答由中英文词表检测。",
-            "en": "The repository includes toolcalling and refusal suites. Tool success checks whether the expected tool name was emitted; it does not execute the tool. Schema checks cover JSON and required fields, not full JSON Schema validation. Refusal detection uses English and Chinese phrase lists."
+            "zh": "内置 toolcalling 与 refusal 两套任务。工具成功信号检查是否输出预期工具名，不执行那个工具；schema 检查 JSON、required 字段与声明的属性类型/枚举，不是完整 JSON Schema 验证。拒答由中英文词表检测。",
+            "en": "The repository includes toolcalling and refusal suites. Tool success checks whether the expected tool name was emitted; it does not execute the tool. Schema checks cover JSON, required fields and declared property types/enums, not full JSON Schema validation. Refusal detection uses English and Chinese phrase lists."
           },
           "mobile": {
             "light": "/assets/presentation/integrations-mobile-light.svg",

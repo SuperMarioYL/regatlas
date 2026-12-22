@@ -74,7 +74,7 @@ These commands still use fixtures. Live `replay --suite ... --model NAME` calls 
 
 Produce deltas for tool matching and argument checks across six tasks without executing named tools.
 
-```text
+````text
 $ .venv/bin/python examples/presentation-demo.py
 ## regatlas delta map
 
@@ -95,7 +95,7 @@ $ .venv/bin/python examples/presentation-demo.py
   }
 }
 ```
-```
+````
 
 ## Capabilities and integration
 

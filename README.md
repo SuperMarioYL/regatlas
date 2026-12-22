@@ -74,7 +74,7 @@ uv pip install --python .venv/bin/python -e .
 
 得到六项任务的工具匹配与参数检查差值；未执行响应中命名的工具。
 
-```text
+````text
 $ .venv/bin/python examples/presentation-demo.py
 ## regatlas delta map
 
@@ -95,7 +95,7 @@ $ .venv/bin/python examples/presentation-demo.py
   }
 }
 ```
-```
+````
 
 ## 能力与接入
 
